@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from minidb import statements
+from storage import Store, connect
 
 
 class Acceptance(unittest.TestCase):
@@ -15,9 +16,11 @@ class Acceptance(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.db = Path(directory.name) / "test.db"
 
-    def sql(self, source, success=True):
+    def sql(self, source, success=True, recover=False):
         command = [sys.executable, str(Path(__file__).with_name("minidb.py")),
                    "--db", str(self.db), "-e", source]
+        if recover:
+            command.append("--continue-on-error")
         result = subprocess.run(command, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
@@ -206,6 +209,90 @@ minidb.run(Path(sys.argv[1]), "")
         self.assertEqual(reader.returncode, 0, stderr)
         self.assertEqual(json.loads(stdout.splitlines()[0])["rows"], [[1]])
         self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1], [2]])
+
+    def test_column_constraints_real_and_multiline_insert_are_atomic(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY, code TEXT UNIQUE, score REAL NOT NULL DEFAULT 1)")
+        self.sql("INSERT INTO t (id, code) VALUES (1, NULL), (2, NULL)")
+        self.sql("INSERT INTO t VALUES (3, 'a', 3.5), (4, 'a', 4.5)", False)
+        self.sql("INSERT INTO t VALUES (3, 'a', NULL)", False)
+        self.sql("INSERT INTO t VALUES (3, 'a', 1e999)", False)
+        self.sql("INSERT INTO t VALUES (3, 'a', .5), (4, 'b', -1.25e1)")
+        self.sql("UPDATE t SET code = 'a' WHERE id = 4", False)
+        self.assertEqual(self.sql("SELECT id, score FROM t ORDER BY id")[0]["rows"],
+                         [[1, 1.0], [2, 1.0], [3, 0.5], [4, -12.5]])
+        self.assertEqual(self.sql("SELECT SUM(score) FROM t")[0]["rows"], [[-10.0]])
+        self.sql("ALTER TABLE t ADD flag TEXT NOT NULL", False)
+        self.sql("ALTER TABLE t ADD flag TEXT UNIQUE DEFAULT 'x'", False)
+        self.sql("ALTER TABLE t ADD flag TEXT NOT NULL DEFAULT 'x'")
+        self.assertEqual(self.sql("SELECT COUNT(flag) FROM t")[0]["rows"], [[4]])
+
+    def test_boolean_precedence_and_null_on_query_update_and_delete(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY, score INT); "
+                 "INSERT INTO t VALUES (1, NULL), (2, 20), (3, 30), (4, NULL)")
+        self.assertEqual(self.sql(
+            "SELECT id FROM t WHERE id = 1 OR id >= 2 AND score >= 30")[0]["rows"], [[1], [3]])
+        self.assertEqual(self.sql(
+            "SELECT id FROM t WHERE (id = 1 OR id >= 2) AND score >= 30")[0]["rows"], [[3]])
+        self.assertEqual(self.sql(
+            "SELECT id FROM t WHERE score = NULL OR score IS NOT NULL")[0]["rows"], [[2], [3]])
+        self.sql("UPDATE t SET score = 10 WHERE score IS NULL AND id < 4")
+        self.sql("DELETE FROM t WHERE score IS NULL OR (score >= 30 AND id > 2)")
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1, 10], [2, 20]])
+        self.sql("SELECT id FROM t WHERE id = 1 OR missing IS NULL", False)
+
+    def test_secondary_index_selection_and_maintenance(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY, category INT, score REAL); "
+                 "INSERT INTO t VALUES (1, 1, 2.5), (2, 1, 5.5), (3, 2, NULL), (4, 1, 8.5); "
+                 "CREATE INDEX ix_category ON t(category); CREATE INDEX ix_score ON t(score)")
+        result = self.sql(
+            "EXPLAIN ANALYZE SELECT id FROM t WHERE category = 1 AND score > 8")[0]
+        self.assertEqual(result["plan"][0]["index"], "ix_score")
+        self.assertEqual([item["candidate_rows"] for item in result["plan"][0]["candidates"]], [3, 1])
+        self.assertEqual(result["base_rows_read"], 1)
+        self.assertEqual(result["rows_returned"], 1)
+        null_plan = self.sql("EXPLAIN SELECT id FROM t WHERE score IS NULL")[0]
+        self.assertEqual(null_plan["plan"][0]["index"], "ix_score")
+        self.assertEqual(self.sql("SELECT id FROM t WHERE score IS NULL")[0]["rows"], [[3]])
+        fallback = self.sql("EXPLAIN SELECT id FROM t WHERE id = 1 OR score = 8.5")[0]
+        self.assertEqual(fallback["plan"][0]["operation"], "TABLE SCAN")
+        self.assertEqual(self.sql(
+            "SELECT id FROM t WHERE id = 1 OR score = 8.5")[0]["rows"], [[1], [4]])
+        self.sql("UPDATE t SET score = 9.5 WHERE id = 1; DELETE FROM t WHERE score = 8.5")
+        self.assertEqual(self.sql("SELECT id FROM t WHERE score > 8")[0]["rows"], [[1]])
+        self.sql("CREATE UNIQUE INDEX ux ON t(category)", False)
+        self.sql("CREATE INDEX ux ON t(category); DROP INDEX ux; DROP INDEX ix_score")
+        self.assertEqual(self.sql("EXPLAIN SELECT id FROM t WHERE score > 8")[0]["plan"][0]["operation"],
+                         "TABLE SCAN")
+        self.sql("ALTER TABLE t DROP COLUMN category; CREATE INDEX ix_category ON t(score)")
+
+    def test_statement_savepoint_allows_commit_after_failed_batch(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY, code TEXT UNIQUE)")
+        self.sql("""
+            BEGIN;
+            INSERT INTO t VALUES (1, 'keep');
+            INSERT INTO t VALUES (2, 'undo'), (3, 'keep');
+            INSERT INTO t VALUES (4, 'after');
+            UPDATE t SET code = 'duplicate';
+            INSERT INTO t VALUES (5, 'undo');
+            COMMIT;
+        """, success=False, recover=True)
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1, "keep"], [4, "after"], [5, "undo"]])
+        self.sql("BEGIN; INSERT INTO t VALUES (6, 'partial'); wrong; COMMIT", False)
+        self.assertEqual(self.sql("SELECT id FROM t WHERE id = 6")[0]["rows"], [])
+
+    def test_existing_paged_format_upgrades_without_rewriting_records(self):
+        connection = connect(self.db)
+        try:
+            store = Store(connection)
+            store.initialize()
+            table = store.create("t", {"id": ["INT", None]}, "id")
+            connection.execute("INSERT INTO records (table_id, pk, payload) VALUES (?, ?, ?)",
+                               (table.id, "i7", '{"id": 7}'))
+        finally:
+            connection.close()
+        self.assertEqual(self.sql("SELECT * FROM t WHERE id = 7")[0]["rows"], [[7]])
+        self.sql("CREATE INDEX ix ON t(id); INSERT INTO t VALUES (8)")
+        self.assertEqual(self.sql("SELECT * FROM t ORDER BY id")[0]["rows"], [[7], [8]])
 
 
 if __name__ == "__main__":
