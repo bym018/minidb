@@ -1,6 +1,6 @@
 # MiniDB 用户手册
 
-在 Linux 项目目录使用 Python 3.8+ 运行，无第三方依赖。首次写入自动创建数据库。用一个新的数据库文件运行演示，脚本最后会删除示例表。
+在 Linux 项目目录使用 Python 3.8+ 运行，无第三方依赖。第一次执行 SQL 时自动创建数据库。用一个新的数据库文件运行演示，脚本最后会删除示例表。
 
 ```sh
 python3 minidb.py --db demo.db < demo.sql
@@ -56,3 +56,17 @@ ROLLBACK;
 脚本遇到错误会退出并丢弃当前未提交事务，之前提交的修改仍保留。事务未关闭就到达输入末尾也会报错并回滚。不支持嵌套事务。
 
 运行测试：`python3 -m unittest -v`。
+
+## 存储、并发和查询计划
+
+默认使用 Python 标准库 `sqlite3` 的 4 KiB 数据页、约 2 MiB 的每连接页缓存、WAL 和 B 树。MiniDB 继续负责 SQL 解析、类型约束和关系运算。新库以文件形式保存，旧 JSON 库首次打开会自动迁移，原文件保留为 `<数据库文件>.legacy.json`。旧版 MiniDB 如需读取原始格式，使用备份文件。
+
+多个进程可以读同一个库，同时允许一个写事务。显式事务的第一次读取建立快照，其他进程随后提交的数据在这个快照结束前不可见。写入等待忙锁最多约 5 秒。旧读快照升级为写事务时若已发生并发提交，需要重试整个事务。
+
+```sql
+EXPLAIN SELECT score FROM exams WHERE id = 7;
+EXPLAIN ANALYZE SELECT score FROM exams WHERE id = 7;
+EXPLAIN ANALYZE SELECT score FROM exams WHERE score = 90;
+```
+
+在用 `id INT PRIMARY KEY` 建表后，第一个查询条件可走主键索引，按 `score` 查则扫描表。主键范围条件也可使用索引。`EXPLAIN` 只生成计划。`EXPLAIN ANALYZE` 实际运行 SELECT，返回执行计划、基表读取行数与结果行数。基表指标只统计 FROM 的首张表，单位为行。

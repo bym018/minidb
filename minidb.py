@@ -1,15 +1,14 @@
-"""Single-process relational database with an atomic JSON snapshot."""
+"""Local relational database with paged storage and WAL transactions."""
 import argparse
-import copy
-import fcntl
 import json
-import os
 import operator
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 import re
 import sys
-import tempfile
+import sqlite3
+
+from storage import open_database
 
 
 class DBError(ValueError):
@@ -31,10 +30,10 @@ def compare(left, op, right):
 
 
 class Statement:
-    def __init__(self, tokens, tables):
+    def __init__(self, tokens, store):
         self.tokens = iter(tokens)
         self.token = next(self.tokens, None)
-        self.tables = tables
+        self.store = store
 
     def take(self):
         value = self.token
@@ -79,9 +78,10 @@ class Statement:
         return self.lookup_table(self.name())
 
     def lookup_table(self, name):
-        if name not in self.tables:
+        table = self.store.get(name)
+        if table is None:
             raise DBError(f"unknown table {name}")
-        return self.tables[name]
+        return table
 
     def definition(self, primary_keys=None):
         name = self.name()
@@ -109,34 +109,20 @@ class Statement:
         if value is not None and not isinstance(value, {"INT": int, "TEXT": str}[kind]):
             raise DBError(f"expected {kind}, got {value!r}")
 
-    @staticmethod
-    def check_primary_key(table):
-        key = table.get("primary_key")
-        if key is None:
-            return
-        seen = set()
-        for row in table["rows"]:
-            value = row[key]
-            if value is None:
-                raise DBError(f"PRIMARY KEY {key} cannot be NULL")
-            if value in seen:
-                raise DBError(f"duplicate PRIMARY KEY {key}: {value!r}")
-            seen.add(value)
-
     def column(self, table):
         name = self.name()
-        if name not in table["schema"]:
+        if name not in table.schema:
             raise DBError(f"unknown column {name}")
         return name
 
-    def predicate(self, table):
+    def condition(self, table):
         if not self.accept("WHERE"):
-            return lambda row: True
+            return None
         name = self.column(table)
         op = self.comparison()
         value = self.literal()
-        self.check(table["schema"][name][0], value)
-        return lambda row: compare(row[name], op, value)
+        self.check(table.schema[name][0], value)
+        return name, op, value
 
     def comparison(self):
         op = self.take()
@@ -149,7 +135,7 @@ class Statement:
         if command == "CREATE":
             self.need("TABLE")
             name = self.name()
-            if name in self.tables:
+            if self.store.get(name) is not None:
                 raise DBError("table already exists")
             self.need("(")
             primary_keys = []
@@ -158,42 +144,42 @@ class Statement:
             schema = dict(fields)
             if len(schema) != len(fields):
                 raise DBError("duplicate column")
-            table = {"schema": schema, "rows": []}
-            if primary_keys:
-                table["primary_key"] = primary_keys[0]
-            self.tables[name] = table
+            self.store.create(name, schema, primary_keys[0] if primary_keys else None)
         elif command == "DROP":
             self.need("TABLE")
             name = self.name()
-            if self.tables.pop(name, None) is None:
+            if not self.store.drop(name):
                 raise DBError(f"unknown table {name}")
         elif command == "ALTER":
             self.need("TABLE")
             table = self.table()
-            schema = table["schema"]
+            schema = table.schema
             if self.accept("ADD"):
                 self.accept("COLUMN")
                 name, field = self.definition()
                 if name in schema:
                     raise DBError("duplicate column")
                 schema[name] = field
-                for row in table["rows"]:
+                for row_id, row in list(table.records()):
                     row[name] = field[1]
+                    table.mutate(row, row_id)
             else:
                 self.need("DROP")
                 self.accept("COLUMN")
                 name = self.column(table)
-                if name == table.get("primary_key"):
+                if name == table.primary_key:
                     raise DBError("cannot drop PRIMARY KEY column")
                 if len(schema) == 1:
                     raise DBError("cannot drop last column")
                 del schema[name]
-                for row in table["rows"]:
+                for row_id, row in list(table.records()):
                     del row[name]
+                    table.mutate(row, row_id)
+            table.save_schema()
         elif command == "INSERT":
             self.need("INTO")
             table = self.table()
-            schema = table["schema"]
+            schema = table.schema
             names = list(schema)
             if self.accept("("):
                 names = self.series(lambda: self.column(table))
@@ -208,10 +194,13 @@ class Statement:
             for name, value in zip(names, values):
                 self.check(schema[name][0], value)
                 row[name] = value
-            table["rows"].append(row)
-            self.check_primary_key(table)
+            table.mutate(row)
             return {"affected": 1}
-        elif command == "SELECT":
+        elif command in ("SELECT", "EXPLAIN"):
+            if command == "EXPLAIN":
+                analyze = self.accept("ANALYZE")
+                self.need("SELECT")
+                return Query(self).execute(explain=True, analyze=analyze)
             return Query(self).execute()
         elif command in ("UPDATE", "DELETE"):
             if command == "DELETE":
@@ -222,21 +211,21 @@ class Statement:
                 name = self.column(table)
                 self.need("=")
                 value = self.literal()
-                self.check(table["schema"][name][0], value)
-            matches = self.predicate(table)
-            kept = []
-            count = 0
-            for row in table["rows"]:
-                if matches(row):
-                    count += 1
-                    if command == "DELETE":
-                        continue
+                self.check(table.schema[name][0], value)
+            condition = self.condition(table)
+            records = table.records(condition)
+            if condition is not None:
+                column, op, operand = condition
+                records = ((row_id, row) for row_id, row in records
+                           if compare(row[column], op, operand))
+            affected = list(records)
+            for row_id, row in affected:
+                if command == "DELETE":
+                    table.delete(row_id)
+                else:
                     row[name] = value
-                kept.append(row)
-            table["rows"] = kept
-            if command == "UPDATE" and name == table.get("primary_key"):
-                self.check_primary_key(table)
-            return {"affected": count}
+                    table.mutate(row, row_id)
+            return {"affected": len(affected)}
         else:
             raise DBError(f"unknown command {command}")
         return {"ok": True}
@@ -290,7 +279,7 @@ class Query:
     def bind(self, ref):
         qualifier, name = ref
         matches = [(alias, name) for alias, table in self.sources.items()
-                   if (qualifier is None or alias == qualifier) and name in table["schema"]]
+                   if (qualifier is None or alias == qualifier) and name in table.schema]
         if not matches:
             raise DBError(f"unknown column {self.label(ref)}")
         if len(matches) > 1:
@@ -299,7 +288,7 @@ class Query:
 
     def kind(self, key):
         alias, name = key
-        return self.sources[alias]["schema"][name][0]
+        return self.sources[alias].schema[name][0]
 
     @staticmethod
     def label(ref):
@@ -327,7 +316,7 @@ class Query:
                     raise DBError(f"unknown table or alias {qualifier}")
                 for source, table in self.sources.items():
                     if qualifier is None or source == qualifier:
-                        for name in table["schema"]:
+                        for name in table.schema:
                             columns.append(name)
                             expressions.append((None, (source, name)))
                 continue
@@ -356,14 +345,14 @@ class Query:
         return alias, table, outer, left, op, right
 
     @staticmethod
-    def scan(alias, table):
-        for row in table["rows"]:
+    def scan(alias, table, condition=None):
+        for _, row in table.records(condition):
             yield {(alias, name): value for name, value in row.items()}
 
     def joined(self, rows, join):
         alias, table, outer, left, op, right = join
         candidates = list(self.scan(alias, table))
-        missing = {(alias, name): None for name in table["schema"]}
+        missing = {(alias, name): None for name in table.schema}
         for base in rows:
             matched = False
             for candidate in candidates:
@@ -374,14 +363,14 @@ class Query:
             if outer and not matched:
                 yield {**base, **missing}
 
-    def filter(self):
+    def condition(self):
         if not self.sql.accept("WHERE"):
-            return lambda row: True
+            return None
         key = self.bind(self.column_ref())
         op = self.sql.comparison()
         value = self.sql.literal()
         self.sql.check(self.kind(key), value)
-        return lambda row: compare(row[key], op, value)
+        return key, op, value
 
     def ordering(self, aliases):
         function, ref = self.expression()
@@ -409,14 +398,14 @@ class Query:
             return len(values)
         return sum(values) if values else None
 
-    def execute(self):
+    def execute(self, explain=False, analyze=False):
         specs = self.sql.series(self.projection)
         self.sql.need("FROM")
         alias, table = self.source()
         joins = []
         while (join := self.join()) is not None:
             joins.append(join)
-        predicate = self.filter()
+        condition = self.condition()
         group_keys = []
         if self.sql.accept("GROUP"):
             self.sql.need("BY")
@@ -439,10 +428,41 @@ class Query:
                 function is None and key not in group_keys for function, key in expressions):
             raise DBError("non-aggregate columns must appear in GROUP BY")
 
-        rows = self.scan(alias, table)
+        storage_condition = None
+        if condition is not None:
+            key, op, operand = condition
+            if key[0] == alias:
+                storage_condition = key[1], op, operand
+
+        plan = [{"table": alias, "operation": "PRIMARY KEY SEARCH"
+                 if table.uses_index(storage_condition) else "TABLE SCAN"}]
+        plan.extend({"table": name, "operation": "NESTED LOOP LEFT JOIN"
+                     if outer else "NESTED LOOP INNER JOIN"}
+                    for name, _, outer, *_ in joins)
+        if group_keys or aggregate:
+            plan.append({"operation": "GROUP" if group_keys else "AGGREGATE"})
+        if ordering:
+            plan.append({"operation": "SORT"})
+        if limit is not None:
+            plan.append({"operation": "LIMIT", "count": limit})
+        if explain and not analyze:
+            return {"plan": plan}
+
+        rows = self.scan(alias, table, storage_condition)
+        visited = 0
+
+        def count_rows(source):
+            nonlocal visited
+            for row in source:
+                visited += 1
+                yield row
+
+        if analyze:
+            rows = count_rows(rows)
         for join in joins:
             rows = self.joined(rows, join)
-        rows = filter(predicate, rows)
+        if condition is not None:
+            rows = filter(lambda row: compare(row[key], op, operand), rows)
         if group_keys:
             buckets = {}
             for row in rows:
@@ -463,9 +483,11 @@ class Query:
         if limit is not None:
             # Python slices are bounded by sys.maxsize, SQL integers are not.
             groups = islice(groups, min(limit, sys.maxsize))
-        return {"columns": columns,
-                "rows": [[self.value(expression, group) for expression in projections]
-                         for group in groups]}
+        result = [[self.value(expression, group) for expression in projections]
+                  for group in groups]
+        if analyze:
+            return {"plan": plan, "base_rows_read": visited, "rows_returned": len(result)}
+        return {"columns": columns, "rows": result}
 
 
 def statements(source):
@@ -486,59 +508,39 @@ def statements(source):
         yield tokens
 
 
-def commit(path, tables):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
-        temp = Path(file.name)
-        try:
-            json.dump(tables, file, ensure_ascii=False)
-            file.flush()
-            os.fsync(file.fileno())
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-
-
 def run(path, source):
-    with open(str(path) + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        tables = json.loads(path.read_text()) if path.exists() else {}
-        transaction_open = False
-        dirty = False
-        for tokens in statements(source):
+    script = iter(statements(source))
+    first = next(script, None)
+    if first is None:
+        return
+    with open_database(path) as store:
+        connection = store.connection
+        for tokens in chain((first,), script):
             command = tokens[0].upper()
             if command in ("BEGIN", "COMMIT", "ROLLBACK"):
                 if len(tokens) != 1:
                     raise DBError(f"unexpected token {tokens[1]}")
                 if command == "BEGIN":
-                    if transaction_open:
+                    if connection.in_transaction:
                         raise DBError("transaction already open")
-                    original = tables
-                    transaction_open = True
+                    connection.execute("BEGIN")
                 else:
-                    if not transaction_open:
+                    if not connection.in_transaction:
                         raise DBError(f"{command} requires an open transaction")
-                    if command == "ROLLBACK":
-                        tables = original
-                    elif dirty:
-                        commit(path, tables)
-                    transaction_open = False
-                    dirty = False
+                    connection.execute(command)
                 result = {"ok": True}
             else:
-                writing = command != "SELECT"
-                candidate = copy.deepcopy(tables) if writing else tables
-                statement = Statement(tokens, candidate)
+                autocommit = not connection.in_transaction
+                if autocommit:
+                    connection.execute("BEGIN" if command in ("SELECT", "EXPLAIN") else "BEGIN IMMEDIATE")
+                statement = Statement(tokens, store)
                 result = statement.execute()
                 if statement.token is not None:
                     raise DBError(f"unexpected token {statement.token}")
-                if writing:
-                    if transaction_open:
-                        dirty = True
-                    else:
-                        commit(path, candidate)
-                    tables = candidate
-            print(json.dumps(result, ensure_ascii=False))
-        if transaction_open:
+                if autocommit:
+                    connection.commit()
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        if connection.in_transaction:
             raise DBError("unclosed transaction was rolled back")
 
 
@@ -549,7 +551,7 @@ def main():
     args = cli.parse_args()
     try:
         run(args.db, sys.stdin.read() if args.e is None else args.e)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

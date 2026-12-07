@@ -1,9 +1,12 @@
 import json
 from pathlib import Path
 import subprocess
+import select
 import sys
 import tempfile
 import unittest
+
+from minidb import statements
 
 
 class Acceptance(unittest.TestCase):
@@ -22,7 +25,7 @@ class Acceptance(unittest.TestCase):
     def test_demo(self):
         results = self.sql(Path(__file__).with_name("demo.sql").read_text())
         self.assertEqual(results[4]["rows"], [["铃", 91]])
-        self.assertEqual(json.loads(self.db.read_text()), {})
+        self.sql("SELECT * FROM students", False)
 
     def test_reopen_and_statement_rollback(self):
         self.sql("CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('a;''b--')")
@@ -123,6 +126,86 @@ class Acceptance(unittest.TestCase):
             "SELECT id FROM t LIMIT -1",
         ):
             self.sql(query, False)
+
+    def test_legacy_migration_preserves_rows_schema_and_backup(self):
+        legacy = {"t": {"schema": {"id": ["INT", None], "name": ["TEXT", "默认"]},
+                        "rows": [{"id": 10, "name": "旧数据"}], "primary_key": "id"}}
+        original = json.dumps(legacy, ensure_ascii=False)
+        self.db.write_text(original, encoding="utf-8")
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[10, "旧数据"]])
+        self.assertEqual(self.db.with_name("test.db.legacy.json").read_text(encoding="utf-8"), original)
+        self.sql("INSERT INTO t (id) VALUES (10)", False)
+        self.sql("INSERT INTO t (id) VALUES (11)")
+        self.assertEqual(self.sql("SELECT name FROM t WHERE id = 11")[0]["rows"], [["默认"]])
+
+    def test_primary_key_plan_point_range_and_large_integer_order(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY, score INT); "
+                 "INSERT INTO t VALUES (100000000000000000000, 1); "
+                 "INSERT INTO t VALUES (-20, 2); INSERT INTO t VALUES (10, 3); "
+                 "INSERT INTO t VALUES (2, 4)")
+        point = self.sql("EXPLAIN ANALYZE SELECT * FROM t WHERE id = 2")[0]
+        scan = self.sql("EXPLAIN ANALYZE SELECT * FROM t WHERE score = 4")[0]
+        self.assertEqual(point["plan"][0]["operation"], "PRIMARY KEY SEARCH")
+        self.assertEqual(scan["plan"][0]["operation"], "TABLE SCAN")
+        self.assertEqual((point["base_rows_read"], scan["base_rows_read"]), (1, 4))
+        self.assertEqual(self.sql("SELECT id FROM t WHERE id >= 10 ORDER BY id")[0]["rows"],
+                         [[10], [100000000000000000000]])
+        self.assertEqual(self.sql("SELECT id FROM t WHERE id <= 2 ORDER BY id")[0]["rows"], [[-20], [2]])
+        self.assertEqual(self.sql("EXPLAIN SELECT id FROM t WHERE id > 2")[0]["plan"][0]["operation"],
+                         "PRIMARY KEY SEARCH")
+
+    def paused_script(self, before, after):
+        # Pause the actual SQL runner between statements, keeping its connection open.
+        harness = """
+import sys
+from pathlib import Path
+import minidb
+parse = minidb.statements
+def steps(source):
+    yield from parse(sys.argv[2])
+    print("ready", file=sys.stderr, flush=True)
+    sys.stdin.readline()
+    yield from parse(sys.argv[3])
+minidb.statements = steps
+minidb.run(Path(sys.argv[1]), "")
+"""
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", harness, str(self.db), before, after],
+            cwd=Path(__file__).parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.close_child, process)
+        # Use a separate marker on stderr to avoid buffering multiple stdout lines.
+        self.assertTrue(select.select([process.stderr], [], [], 5)[0], "child did not start")
+        self.assertEqual(process.stderr.readline().strip(), "ready")
+        for _ in statements(before):
+            self.assertTrue(process.stdout.readline(), "child exited before reaching barrier")
+        return process
+
+    @staticmethod
+    def close_child(process):
+        if process.poll() is None:
+            process.kill()
+        process.communicate(timeout=5)
+
+    def test_killed_writer_keeps_commits_and_drops_uncommitted_changes(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY)")
+        writer = self.paused_script("INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2)", "")
+        self.assertTrue(self.db.with_name("test.db-wal").exists())
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1]])
+        writer.kill()
+        writer.wait(timeout=5)
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1]])
+        self.sql("INSERT INTO t VALUES (3)")
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1], [3]])
+
+    def test_concurrent_writer_commits_without_changing_reader_snapshot(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+        reader = self.paused_script("BEGIN; SELECT * FROM t", "SELECT * FROM t; COMMIT")
+        self.sql("BEGIN; INSERT INTO t VALUES (2); COMMIT")
+        stdout, stderr = reader.communicate("\n", timeout=5)
+        self.assertEqual(reader.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout.splitlines()[0])["rows"], [[1]])
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1], [2]])
 
 
 if __name__ == "__main__":
