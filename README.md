@@ -1,0 +1,25 @@
+# MiniDB 用户手册
+
+在 Linux 项目目录使用 Python 3.8+ 运行，无第三方依赖。首次写入自动创建数据库。用一个新的数据库文件运行演示，脚本最后会删除示例表。
+
+```sh
+python3 minidb.py --db demo.db < demo.sql
+python3 minidb.py --db grades.db -e "CREATE TABLE exams (id INT, score INT DEFAULT 0)"
+python3 minidb.py --db grades.db -e "INSERT INTO exams (id) VALUES (7); SELECT * FROM exams"
+```
+
+最后一条查询返回 `{"columns": ["id", "score"], "rows": [[7, 0]]}`。每条成功语句输出一行 JSON。错误写到 stderr 并以状态 1 退出，脚本中此前成功的语句保留。默认数据库是当前目录的 mini.db。直接从终端输入时按 Ctrl-D 执行整段输入。
+
+| 操作 | 语法示例 |
+|---|---|
+| 创建表 | CREATE TABLE t (id INT, label TEXT DEFAULT '空') |
+| 加列或删列 | ALTER TABLE t ADD COLUMN n INT DEFAULT 0 或 ALTER TABLE t DROP COLUMN n |
+| 删除整表 | DROP TABLE t |
+| 插入一行 | INSERT INTO t (id, label) VALUES (1, 'a') |
+| 查询 | SELECT id, label FROM t WHERE id >= 1 |
+| 修改一列 | UPDATE t SET label = 'b' WHERE id = 1 |
+| 删除记录 | DELETE FROM t WHERE id = 1 |
+
+语句以分号分隔，末尾分号可省略。支持 -- 行注释。标识符由 ASCII 字母、数字和下划线组成，首字符不能是数字，大小写等价。字符串用单引号，内部单引号写两次。省略插入列清单时按建表列顺序提供所有值。显式指定部分列时，其余列使用默认值，未声明默认值则填 NULL。加列时给已有记录填相同默认值。
+
+查询、修改和删除支持一个 WHERE 比较条件，运算符为 =、<>、!=、<、<=、>、>=。参与比较的任一值为 NULL 时该行不会命中。省略 WHERE 会选中全部记录。删表、删列和已提交的数据修改均无法通过 SQL 撤销。
