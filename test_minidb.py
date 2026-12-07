@@ -70,6 +70,60 @@ class Acceptance(unittest.TestCase):
         self.sql("ROLLBACK", False)
         self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1]])
 
+    def test_join_group_order_and_limit(self):
+        self.sql("""
+            CREATE TABLE students (id INT PRIMARY KEY, name TEXT);
+            CREATE TABLE enrollments (student_id INT, credits INT);
+            INSERT INTO students VALUES (1, 'Ada');
+            INSERT INTO students VALUES (2, 'Lin');
+            INSERT INTO students VALUES (3, 'Sam');
+            INSERT INTO enrollments VALUES (1, 3);
+            INSERT INTO enrollments VALUES (1, NULL);
+            INSERT INTO enrollments VALUES (2, 4);
+            INSERT INTO enrollments VALUES (NULL, 5);
+        """)
+        self.assertEqual(self.sql("""
+            SELECT s.name, COUNT(e.student_id) AS courses, SUM(e.credits) AS credits
+            FROM students AS s LEFT JOIN enrollments e ON s.id = e.student_id
+            GROUP BY s.id, s.name ORDER BY courses DESC, s.name ASC LIMIT 3
+        """), [{"columns": ["name", "courses", "credits"],
+                "rows": [["Ada", 2, 3], ["Lin", 1, 4], ["Sam", 0, None]]}])
+        self.assertEqual(self.sql("""
+            SELECT s.name, e.credits FROM students s
+            INNER JOIN enrollments e ON e.student_id = s.id
+            WHERE s.id >= 1 ORDER BY e.credits DESC LIMIT 2
+        """)[0]["rows"], [["Lin", 4], ["Ada", 3]])
+        self.assertEqual(self.sql("""
+            SELECT s.*, e.* FROM students s LEFT OUTER JOIN enrollments e
+            ON s.id = e.student_id WHERE s.id = 3
+        """)[0]["rows"], [[3, "Sam", None, None]])
+
+    def test_aggregate_and_order_boundaries(self):
+        self.sql("CREATE TABLE t (id INT, score INT)")
+        self.assertEqual(self.sql("SELECT COUNT(*), COUNT(score), SUM(score) FROM t")[0]["rows"],
+                         [[0, 0, None]])
+        self.assertEqual(self.sql("SELECT id, COUNT(*) FROM t GROUP BY id")[0]["rows"], [])
+        self.sql("INSERT INTO t VALUES (1, 8); INSERT INTO t VALUES (2, NULL); INSERT INTO t VALUES (3, 8)")
+        self.assertEqual(self.sql("SELECT id FROM t ORDER BY score ASC, id DESC")[0]["rows"],
+                         [[2], [3], [1]])
+        self.assertEqual(self.sql("SELECT score, COUNT(*) FROM t GROUP BY score ORDER BY score")[0]["rows"],
+                         [[None, 1], [8, 2]])
+        self.assertEqual(self.sql("SELECT * FROM t LIMIT 0")[0]["rows"], [])
+        self.assertEqual(self.sql("SELECT id FROM t ORDER BY id LIMIT 1")[0]["rows"], [[1]])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM t WHERE id > 9")[0]["rows"], [[0]])
+
+    def test_query_binding_rejects_invalid_queries_even_on_empty_tables(self):
+        self.sql("CREATE TABLE t (id INT, title TEXT); CREATE TABLE u (id INT)")
+        for query in (
+            "SELECT id FROM t JOIN u ON t.id = u.id",
+            "SELECT t.id FROM t JOIN u ON t.title = u.id",
+            "SELECT id, COUNT(*) FROM t",
+            "SELECT SUM(title) FROM t",
+            "SELECT id FROM t ORDER BY missing",
+            "SELECT id FROM t LIMIT -1",
+        ):
+            self.sql(query, False)
+
 
 if __name__ == "__main__":
     unittest.main()
