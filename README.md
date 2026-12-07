@@ -12,7 +12,7 @@ python3 minidb.py --db grades.db -e "INSERT INTO exams (id) VALUES (7); SELECT *
 
 | 操作 | 语法示例 |
 |---|---|
-| 创建表 | CREATE TABLE t (id INT, label TEXT DEFAULT '空') |
+| 创建表 | CREATE TABLE t (id INT PRIMARY KEY, label TEXT DEFAULT '空') |
 | 加列或删列 | ALTER TABLE t ADD COLUMN n INT DEFAULT 0 或 ALTER TABLE t DROP COLUMN n |
 | 删除整表 | DROP TABLE t |
 | 插入一行 | INSERT INTO t (id, label) VALUES (1, 'a') |
@@ -22,4 +22,21 @@ python3 minidb.py --db grades.db -e "INSERT INTO exams (id) VALUES (7); SELECT *
 
 语句以分号分隔，末尾分号可省略。支持 -- 行注释。标识符由 ASCII 字母、数字和下划线组成，首字符不能是数字，大小写等价。字符串用单引号，内部单引号写两次。省略插入列清单时按建表列顺序提供所有值。显式指定部分列时，其余列使用默认值，未声明默认值则填 NULL。加列时给已有记录填相同默认值。
 
-查询、修改和删除支持一个 WHERE 比较条件，运算符为 =、<>、!=、<、<=、>、>=。参与比较的任一值为 NULL 时该行不会命中。省略 WHERE 会选中全部记录。删表、删列和已提交的数据修改均无法通过 SQL 撤销。
+查询、修改和删除支持一个 WHERE 比较条件，运算符为 =、<>、!=、<、<=、>、>=。参与比较的任一值为 NULL 时该行不会命中。省略 WHERE 会选中全部记录。已提交的修改无法通过 SQL 撤销。
+
+## 主键和事务
+
+建表时可在一个列定义中写 `PRIMARY KEY`。该列不能为 NULL，同一张表内不能有重复键值，也不能用 `ALTER TABLE` 删掉主键列。旧表可以继续按原样使用。
+
+在同一次命令行调用或同一个 SQL 脚本中，用 `BEGIN` 开启事务，`COMMIT` 提交，`ROLLBACK` 放弃。事务内查询能看到自己的修改。未开启事务时，每条写语句自动提交。
+
+```sql
+BEGIN;
+UPDATE exams SET score = 90 WHERE id = 7;
+SELECT * FROM exams WHERE id = 7;
+ROLLBACK;
+```
+
+脚本遇到错误会退出并丢弃当前未提交事务，之前提交的修改仍保留。事务未关闭就到达输入末尾也会报错并回滚。不支持嵌套事务。
+
+运行测试：`python3 -m unittest -v`。

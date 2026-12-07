@@ -69,12 +69,24 @@ class Statement:
             raise DBError(f"unknown table {name}")
         return self.tables[name]
 
-    def definition(self):
+    def definition(self, primary_keys=None):
         name = self.name()
         kind = self.take().upper()
         if kind not in ("INT", "TEXT"):
             raise DBError("expected INT or TEXT")
-        default = self.literal() if self.accept("DEFAULT") else None
+        default = None
+        has_default = False
+        while True:
+            if not has_default and self.accept("DEFAULT"):
+                default = self.literal()
+                has_default = True
+            elif primary_keys is not None and self.accept("PRIMARY"):
+                self.need("KEY")
+                if primary_keys:
+                    raise DBError("only one PRIMARY KEY is supported")
+                primary_keys.append(name)
+            else:
+                break
         self.check(kind, default)
         return name, [kind, default]
 
@@ -82,6 +94,20 @@ class Statement:
     def check(kind, value):
         if value is not None and not isinstance(value, {"INT": int, "TEXT": str}[kind]):
             raise DBError(f"expected {kind}, got {value!r}")
+
+    @staticmethod
+    def check_primary_key(table):
+        key = table.get("primary_key")
+        if key is None:
+            return
+        seen = set()
+        for row in table["rows"]:
+            value = row[key]
+            if value is None:
+                raise DBError(f"PRIMARY KEY {key} cannot be NULL")
+            if value in seen:
+                raise DBError(f"duplicate PRIMARY KEY {key}: {value!r}")
+            seen.add(value)
 
     def column(self, table):
         name = self.name()
@@ -111,12 +137,16 @@ class Statement:
             if name in self.tables:
                 raise DBError("table already exists")
             self.need("(")
-            fields = self.series(self.definition)
+            primary_keys = []
+            fields = self.series(lambda: self.definition(primary_keys))
             self.need(")")
             schema = dict(fields)
             if len(schema) != len(fields):
                 raise DBError("duplicate column")
-            self.tables[name] = {"schema": schema, "rows": []}
+            table = {"schema": schema, "rows": []}
+            if primary_keys:
+                table["primary_key"] = primary_keys[0]
+            self.tables[name] = table
         elif command == "DROP":
             self.need("TABLE")
             name = self.name()
@@ -138,6 +168,8 @@ class Statement:
                 self.need("DROP")
                 self.accept("COLUMN")
                 name = self.column(table)
+                if name == table.get("primary_key"):
+                    raise DBError("cannot drop PRIMARY KEY column")
                 if len(schema) == 1:
                     raise DBError("cannot drop last column")
                 del schema[name]
@@ -162,6 +194,7 @@ class Statement:
                 self.check(schema[name][0], value)
                 row[name] = value
             table["rows"].append(row)
+            self.check_primary_key(table)
             return {"affected": 1}
         elif command == "SELECT":
             names = None if self.accept("*") else self.series(self.name)
@@ -194,6 +227,8 @@ class Statement:
                     row[name] = value
                 kept.append(row)
             table["rows"] = kept
+            if command == "UPDATE" and name == table.get("primary_key"):
+                self.check_primary_key(table)
             return {"affected": count}
         else:
             raise DBError(f"unknown command {command}")
@@ -234,17 +269,44 @@ def run(path, source):
     with open(str(path) + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         tables = json.loads(path.read_text()) if path.exists() else {}
+        transaction_open = False
+        dirty = False
         for tokens in statements(source):
-            writing = tokens[0].upper() != "SELECT"
-            candidate = copy.deepcopy(tables) if writing else tables
-            statement = Statement(tokens, candidate)
-            result = statement.execute()
-            if statement.token is not None:
-                raise DBError(f"unexpected token {statement.token}")
-            if writing:
-                commit(path, candidate)
-                tables = candidate
+            command = tokens[0].upper()
+            if command in ("BEGIN", "COMMIT", "ROLLBACK"):
+                if len(tokens) != 1:
+                    raise DBError(f"unexpected token {tokens[1]}")
+                if command == "BEGIN":
+                    if transaction_open:
+                        raise DBError("transaction already open")
+                    original = tables
+                    transaction_open = True
+                else:
+                    if not transaction_open:
+                        raise DBError(f"{command} requires an open transaction")
+                    if command == "ROLLBACK":
+                        tables = original
+                    elif dirty:
+                        commit(path, tables)
+                    transaction_open = False
+                    dirty = False
+                result = {"ok": True}
+            else:
+                writing = command != "SELECT"
+                candidate = copy.deepcopy(tables) if writing else tables
+                statement = Statement(tokens, candidate)
+                result = statement.execute()
+                if statement.token is not None:
+                    raise DBError(f"unexpected token {statement.token}")
+                if writing:
+                    if transaction_open:
+                        dirty = True
+                    else:
+                        commit(path, candidate)
+                    tables = candidate
             print(json.dumps(result, ensure_ascii=False))
+        if transaction_open:
+            raise DBError("unclosed transaction was rolled back")
 
 
 def main():

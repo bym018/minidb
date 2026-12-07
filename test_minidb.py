@@ -38,6 +38,38 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(self.sql("DELETE FROM t WHERE i = NULL")[0]["affected"], 0)
         self.assertEqual(self.sql("DELETE FROM t")[0]["affected"], 1)
 
+    def test_primary_key_persists_and_rejects_invalid_writes(self):
+        self.sql("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT DEFAULT 0)")
+        self.sql("INSERT INTO accounts (id) VALUES (1); INSERT INTO accounts VALUES (2, 50)")
+        for statement in (
+            "INSERT INTO accounts VALUES (1, 99)",
+            "INSERT INTO accounts (balance) VALUES (99)",
+            "UPDATE accounts SET id = NULL WHERE id = 1",
+            "UPDATE accounts SET id = 3",
+            "ALTER TABLE accounts DROP COLUMN id",
+        ):
+            self.sql(statement, False)
+        self.assertEqual(self.sql("SELECT * FROM accounts")[0]["rows"], [[1, 0], [2, 50]])
+
+    def test_transaction_commit_and_rollback(self):
+        self.sql("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT)")
+        self.sql("INSERT INTO accounts VALUES (1, 100); INSERT INTO accounts VALUES (2, 40)")
+        transfer = "UPDATE accounts SET balance = 80 WHERE id = 1; UPDATE accounts SET balance = 60 WHERE id = 2"
+        result = self.sql(f"BEGIN; {transfer}; SELECT * FROM accounts; ROLLBACK")
+        self.assertEqual(result[-2]["rows"], [[1, 80], [2, 60]])
+        self.assertEqual(self.sql("SELECT * FROM accounts")[0]["rows"], [[1, 100], [2, 40]])
+        self.sql(f"BEGIN; {transfer}; COMMIT")
+        self.assertEqual(self.sql("SELECT * FROM accounts")[0]["rows"], [[1, 80], [2, 60]])
+
+    def test_transaction_errors_discard_only_uncommitted_changes(self):
+        self.sql("CREATE TABLE t (id INT PRIMARY KEY)")
+        self.sql("INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2); INSERT INTO t VALUES (1)", False)
+        self.sql("BEGIN; INSERT INTO t VALUES (3)", False)
+        self.sql("BEGIN; INSERT INTO t VALUES (4); COMMIT extra", False)
+        self.sql("BEGIN; INSERT INTO t VALUES (5); BEGIN", False)
+        self.sql("ROLLBACK", False)
+        self.assertEqual(self.sql("SELECT * FROM t")[0]["rows"], [[1]])
+
 
 if __name__ == "__main__":
     unittest.main()
